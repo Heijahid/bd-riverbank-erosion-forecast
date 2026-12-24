@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BD Riverbank Erosion Forecast</title>
+<style>
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;margin:0;background:#f4f7f5;color:#17302a}
+  main{max-width:920px;margin:0 auto;padding:24px 16px 48px}
+  h1{font-size:1.6rem;margin:.2em 0} .sub{color:#4a635b;margin-top:0}
+  .card{background:#fff;border:1px solid #d8e2dd;border-radius:12px;padding:16px;margin:14px 0}
+  label{font-size:.85rem;font-weight:600;display:block;margin:8px 0 4px}
+  textarea,input,select{width:100%;box-sizing:border-box;padding:8px;border:1px solid #b9ccc4;border-radius:8px;font:inherit}
+  .grid{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px}
+  @media(max-width:640px){.grid{grid-template-columns:1fr}}
+  button{background:#0b6e4f;color:#fff;border:0;border-radius:8px;padding:10px 18px;font:inherit;font-weight:600;cursor:pointer;margin-top:12px}
+  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+  .kpi{background:#eef5f1;border-radius:10px;padding:10px}
+  .kpi b{font-size:1.25rem;display:block} .kpi span{font-size:.78rem;color:#4a635b}
+  .risk{font-weight:800} .CRITICAL{color:#b00020}.HIGH{color:#d35400}.MODERATE{color:#b8860b}.LOW{color:#0b6e4f}
+  canvas{width:100%;height:300px} small{color:#4a635b} code{background:#eef5f1;padding:1px 5px;border-radius:4px}
+</style>
+</head>
+<body>
+<main>
+  <h1>🌊 BD Riverbank Erosion Forecast</h1>
+  <p class="sub">From repeated bankline surveys on one transect, estimate how fast the
+  river is approaching a house, school, road or embankment — with uncertainty,
+  not just a single line. Presets below are <b>synthetic</b> example transects.</p>
+
+  <div class="card">
+    <label for="preset">Example transect (synthetic)</label>
+    <select id="preset"></select>
+    <label for="data">Surveys — one per line: <code>year, distance from bankline to asset (m)</code></label>
+    <textarea id="data" rows="7"></textarea>
+    <div class="grid">
+      <div><label for="horizon">Forecast horizon (years)</label><input id="horizon" type="number" value="10" min="1" max="50"></div>
+      <div><label for="buffer">Safety buffer (m)</label><input id="buffer" type="number" value="30" min="0"></div>
+      <div><label for="households">Households behind asset</label><input id="households" type="number" value="180" min="0"></div>
+    </div>
+    <button id="run">Forecast</button>
+  </div>
+
+  <div class="card">
+    <div class="kpis" id="kpis"></div>
+    <canvas id="chart" width="880" height="300"></canvas>
+    <p><small>Points = surveys · line = OLS trend extended · band = bootstrap
+    P10–P90 forecast range · dashed = safety buffer. Methods: linear regression
+    rate (LRR), Theil–Sen robust slope, end-point rate, residual bootstrap,
+    leave-future-out backtest — same as <code>erosion.py</code>.</small></p>
+  </div>
+
+  <div class="card">
+    <p><small><b>Screening tool only.</b> River migration is episodic: avulsion,
+    one extreme monsoon, dredging or upstream works can break any trend. Use
+    this to prioritise which transects deserve a proper BWDB / river-engineering
+    study and early relocation planning — not as a design or safety guarantee.
+    Distances should come from georeferenced imagery or survey on a fixed
+    transect, measured the same way every year.</small></p>
+  </div>
+</main>
+<script>
+const PRESETS = {
+  "Padma-south-B (synthetic) — fast erosion": {h:180, d:[[2014,310],[2016,292],[2018,255],[2020,238],[2022,196],[2024,168],[2026,121]]},
+  "Jamuna-west-A (synthetic) — fast but far": {h:420, d:[[2014,620],[2016,575],[2018,540],[2020,488],[2022,455],[2024,402],[2026,365]]},
+  "Teesta-north-D (synthetic) — almost at buffer": {h:60, d:[[2014,150],[2016,138],[2018,112],[2020,104],[2022,79],[2024,63],[2026,44]]},
+  "Meghna-east-C (synthetic) — accreting": {h:95, d:[[2014,240],[2016,252],[2018,246],[2020,261],[2022,270],[2024,266],[2026,281]]}
+};
+const $ = id => document.getElementById(id);
+for (const name of Object.keys(PRESETS)) {
+  const o = document.createElement("option"); o.textContent = name; $("preset").appendChild(o);
+}
+function loadPreset(){
+  const p = PRESETS[$("preset").value];
+  $("data").value = p.d.map(r => r.join(", ")).join("\n");
+  $("households").value = p.h;
+  run();
+}
+function ols(xs, ys){
+  const n = xs.length, mx = xs.reduce((a,b)=>a+b)/n, my = ys.reduce((a,b)=>a+b)/n;
+  let sxx=0, sxy=0; xs.forEach((x,i)=>{ sxx+=(x-mx)**2; sxy+=(x-mx)*(ys[i]-my); });
+  const slope = sxy/sxx, intercept = my - slope*mx;
+  let ssr=0, sst=0; xs.forEach((x,i)=>{ ssr+=(ys[i]-intercept-slope*x)**2; sst+=(ys[i]-my)**2; });
+  return {slope, intercept, r2: sst>0 ? 1-ssr/sst : 1};
+}
+function median(a){ const s=[...a].sort((x,y)=>x-y), m=s.length>>1;
+  return s.length%2 ? s[m] : (s[m-1]+s[m])/2; }
+// Deterministic RNG so the demo is reproducible.
+function rng(seed){ return ()=>{ seed=(seed*1103515245+12345)%2147483648; return seed/2147483648; }; }
+
+function run(){
+  const rows = $("data").value.trim().split(/\n+/).map(l =>
+    l.split(/[,\s]+/).filter(Boolean).map(Number)).filter(r => r.length>=2 && r.every(isFinite));
+  if (rows.length < 3){ $("kpis").innerHTML = "<p>Enter at least 3 surveys.</p>"; return; }
+  rows.sort((a,b)=>a[0]-b[0]);
+  const xs = rows.map(r=>r[0]), ys = rows.map(r=>r[1]);
+  const horizon = +$("horizon").value || 10, buffer = +$("buffer").value || 0;
+  const households = +$("households").value || 0;
+  const {slope, intercept, r2} = ols(xs, ys);
+  const pairSlopes = [];
+  for (let i=0;i<xs.length;i++) for (let j=i+1;j<xs.length;j++)
+    pairSlopes.push((ys[j]-ys[i])/(xs[j]-xs[i]));
+  const ts = median(pairSlopes);
+  const epr = (ys.at(-1)-ys[0])/(xs.at(-1)-xs[0]);
+  const lastY = xs.at(-1), lastD = ys.at(-1), targetY = lastY + horizon;
+  const fitted = xs.map(x => intercept + slope*x);
+  const resid = ys.map((y,i)=> y - fitted[i]);
+  const rand = rng(42), boot = [];
+  for (let k=0;k<3000;k++){
+    const synth = fitted.map(f => f + resid[Math.floor(rand()*resid.length)]);
+    const b = ols(xs, synth);
+    boot.push(b.intercept + b.slope*targetY);
+  }
+  boot.sort((a,b)=>a-b);
+  const pct = p => boot[Math.min(boot.length-1, Math.max(0, Math.floor(p*boot.length)))];
+  const pBuf = boot.filter(v => v <= buffer).length / boot.length;
+  const yearsToBuf = lastD <= buffer ? 0 : (slope < 0 ? (lastD-buffer)/(-slope) : Infinity);
+  let mae = null;
+  if (xs.length >= 5){
+    const b = ols(xs.slice(0,-2), ys.slice(0,-2));
+    mae = xs.slice(-2).reduce((s,x,i)=> s + Math.abs(b.intercept+b.slope*x - ys.at(-2+i)), 0)/2;
+  }
+  const risk = (lastD<=buffer || pBuf>=0.7) ? "CRITICAL"
+    : (pBuf>=0.4 || yearsToBuf<=horizon) ? "HIGH"
+    : (pBuf>=0.15 || slope<-2) ? "MODERATE" : "LOW";
+  const f1 = v => (Math.round(v*10)/10).toLocaleString();
+  const kpis = [
+    [`${f1(slope)} m/yr`, "erosion rate (LRR; − = approaching)"],
+    [`${f1(ts)} m/yr`, "Theil–Sen robust rate"],
+    [`${f1(epr)} m/yr`, "end-point rate"],
+    [r2.toFixed(2), "trend R²"],
+    [`${f1(lastD)} m`, `distance now (${lastY})`],
+    [`${f1(intercept+slope*targetY)} m`, `forecast ${targetY} (P10 ${f1(pct(.1))} – P90 ${f1(pct(.9))})`],
+    [`${Math.round(pBuf*100)}%`, `P(within ${buffer} m buffer in ${horizon} yrs)`],
+    [isFinite(yearsToBuf) ? `${f1(yearsToBuf)} yrs` : "—", "years to buffer at current rate"],
+    [mae===null ? "—" : `${f1(mae)} m`, "backtest error (last 2 surveys)"],
+    [Math.round(pBuf*households).toLocaleString(), "expected households at risk"],
+    [`<span class="risk ${risk}">${risk}</span>`, "screening risk class"]
+  ];
+  $("kpis").innerHTML = kpis.map(([v,l]) =>
+    `<div class="kpi"><b>${v}</b><span>${l}</span></div>`).join("");
+  draw(xs, ys, slope, intercept, targetY, pct(.1), pct(.9), buffer);
+}
+function draw(xs, ys, slope, intercept, targetY, p10, p90, buffer){
+  const c = $("chart"), ctx = c.getContext("2d");
+  const W=c.width, H=c.height, pad=48;
+  ctx.clearRect(0,0,W,H);
+  const x0=xs[0], x1=targetY;
+  const yMax = Math.max(...ys, intercept+slope*x0, buffer)*1.1;
+  const yMin = Math.min(0, p10, intercept+slope*targetY)*1.1 - 5;
+  const X = x => pad + (x-x0)/(x1-x0)*(W-2*pad);
+  const Y = y => H-pad - (y-yMin)/(yMax-yMin)*(H-2*pad);
+  ctx.strokeStyle="#c9d8d1"; ctx.fillStyle="#4a635b"; ctx.font="12px system-ui";
+  for (let i=0;i<=4;i++){ const y=yMin+(yMax-yMin)*i/4;
+    ctx.beginPath(); ctx.moveTo(pad,Y(y)); ctx.lineTo(W-pad,Y(y)); ctx.stroke();
+    ctx.fillText(Math.round(y)+" m", 4, Y(y)+4); }
+  [x0, xs.at(-1), targetY].forEach(x => ctx.fillText(x, X(x)-14, H-18));
+  // forecast band
+  ctx.fillStyle="rgba(11,110,79,.18)";
+  ctx.beginPath();
+  ctx.moveTo(X(xs.at(-1)), Y(intercept+slope*xs.at(-1)));
+  ctx.lineTo(X(targetY), Y(p90)); ctx.lineTo(X(targetY), Y(p10)); ctx.closePath(); ctx.fill();
+  // buffer
+  ctx.strokeStyle="#b00020"; ctx.setLineDash([6,4]);
+  ctx.beginPath(); ctx.moveTo(pad,Y(buffer)); ctx.lineTo(W-pad,Y(buffer)); ctx.stroke();
+  ctx.setLineDash([]);
+  // trend
+  ctx.strokeStyle="#0b6e4f"; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.moveTo(X(x0),Y(intercept+slope*x0));
+  ctx.lineTo(X(targetY),Y(intercept+slope*targetY)); ctx.stroke(); ctx.lineWidth=1;
+  // points
+  ctx.fillStyle="#17302a";
+  xs.forEach((x,i)=>{ ctx.beginPath(); ctx.arc(X(x),Y(ys[i]),4,0,7); ctx.fill(); });
+}
+$("preset").addEventListener("change", loadPreset);
+$("run").addEventListener("click", run);
+loadPreset();
+</script>
+</body>
+</html>
